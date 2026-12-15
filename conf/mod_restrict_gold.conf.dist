@@ -1,0 +1,60 @@
+#
+# mod-restrict-gold
+#
+
+[worldserver]
+
+########################################
+# General
+########################################
+#
+#    RestrictGold.Enable
+#        Description: Master switch for the module. When off, nothing is taxed. The
+#                     Realm IRS agents still show the treasury balance.
+#        Default:     1 (enabled)
+#
+
+RestrictGold.Enable = 1
+
+########################################
+# Trade tax
+########################################
+#
+#    RestrictGold.Trade.TaxPercentMin
+#    RestrictGold.Trade.TaxPercentMax
+#        Description: Share of the gold given in a trade that is withheld for the realm
+#                     treasury, in whole percent. Each taxed transfer gets its own rate,
+#                     picked at random from the whole numbers between Min and Max, both
+#                     included: with 1 and 3 the rate is 1%, 2% or 3%. Set both to the
+#                     same value for a fixed rate.
+#                     Setting both to 0 turns the trade tax off.
+#                     The sender pays the full amount, the receiver gets the rest. When
+#                     both players give gold in one trade, each amount gets its own rate.
+#                     Every trade is taxed: there are no exemptions for bots, GM accounts
+#                     or characters of the same account.
+#                     The trade window cannot show the tax, so both players get a chat
+#                     line with the rate used when the trade completes, and a notice with
+#                     the range when a trade opens.
+#        Default:     5 and 5 (a fixed 5%)
+#
+
+RestrictGold.Trade.TaxPercentMin = 5
+RestrictGold.Trade.TaxPercentMax = 5
+
+#
+#    RestrictGold.Trade.MinAmount
+#        Description: Gold amounts below this, in copper, are not taxed.
+#                     10000 = 1 gold.
+#        Default:     0 (every amount is taxed)
+#
+
+RestrictGold.Trade.MinAmount = 0
+
+#
+#    RestrictGold.Trade.Announce
+#        Description: Tell both players in chat when a trade opens that gold is taxed.
+#                     The line sent when tax is actually withheld is always sent.
+#        Default:     1
+#
+
+RestrictGold.Trade.Announce = 1
