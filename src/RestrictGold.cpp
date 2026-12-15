@@ -2,7 +2,8 @@
  * mod-restrict-gold
  *
  * A tax on gold moved between characters: gold given in a trade, gold mailed
- * to another character and cash-on-delivery payments. The withheld gold goes
+ * to another character, cash-on-delivery payments, and gold put into or
+ * taken out of a guild bank. The withheld gold goes
  * to a realm treasury kept in the characters database, and a "Realm IRS"
  * agent in each capital shows the treasury balance.
  */
@@ -13,18 +14,24 @@
 #include "Config.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
+#include "Guild.h"
 #include "Log.h"
 #include "Mail.h"
 #include "ObjectAccessor.h"
+#include "Opcodes.h"
 #include "Player.h"
 #include "Random.h"
 #include "ScriptMgr.h"
 #include "ScriptedGossip.h"
 #include "StringFormat.h"
+#include "Timer.h"
 #include "TradeData.h"
+#include "World.h"
+#include "WorldPacket.h"
 #include "WorldSession.h"
 
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <utility>
 
@@ -46,6 +53,9 @@ namespace
         std::atomic<uint32> mailTaxMinPercent{5};
         std::atomic<uint32> mailTaxMaxPercent{5};
         std::atomic<uint32> mailMinAmount{0};
+        std::atomic<uint32> guildBankTaxMinPercent{5};
+        std::atomic<uint32> guildBankTaxMaxPercent{5};
+        std::atomic<uint32> guildBankMinAmount{0};
         std::atomic<bool> announce{true};
     };
 
@@ -92,6 +102,59 @@ namespace
         return FormatRange(s_config.mailTaxMinPercent, s_config.mailTaxMaxPercent);
     }
 
+    std::string FormatGuildBankTaxRange()
+    {
+        return FormatRange(s_config.guildBankTaxMinPercent, s_config.guildBankTaxMaxPercent);
+    }
+
+    bool GuildBankTaxActive()
+    {
+        return s_config.enabled && s_config.guildBankTaxMaxPercent > 0;
+    }
+
+    // A guild bank money movement that is about to happen on this thread.
+    //
+    // Deposit: the deposit hook also fires for automatic contributions from
+    // other modules (mod-guildfunds calls the same core function), which are
+    // not taxed. A deposit the player made at the bank is recognised by the
+    // client request that precedes it: the packet hook notes the player and
+    // amount, and the deposit hook, called right after on the same thread,
+    // only taxes a deposit that matches the note.
+    //
+    // Withdrawal: the withdraw hook cannot make the bank lose more than the
+    // player receives, so it notes the withdrawal and the money hook reduces
+    // the gold as it reaches the player a moment later.
+    //
+    // A note is used once, must match the player and amount, and goes stale
+    // quickly, so one left behind by a request the core rejected cannot tax
+    // something else.
+    struct PendingBankMove
+    {
+        ObjectGuid player;
+        uint32 amount = 0;
+        uint32 guildId = 0;
+        uint32 notedAt = 0;
+
+        void Note(ObjectGuid who, uint32 howMuch, uint32 guild = 0)
+        {
+            player = who;
+            amount = howMuch;
+            guildId = guild;
+            notedAt = getMSTime();
+        }
+
+        // True if the note matches; the note is cleared either way.
+        bool Take(ObjectGuid who, uint32 howMuch)
+        {
+            bool match = amount && player == who && amount == howMuch && GetMSTimeDiffToNow(notedAt) < 2000;
+            amount = 0;
+            return match;
+        }
+    };
+
+    thread_local PendingBankMove t_depositRequest;
+    thread_local PendingBankMove t_withdrawal;
+
     bool TradeTaxActive()
     {
         return s_config.enabled && s_config.tradeTaxMaxPercent > 0;
@@ -134,6 +197,13 @@ namespace
         // missing row can never make the balance updates silently do nothing.
         CharacterDatabase.DirectExecute("INSERT IGNORE INTO mod_restrict_gold_treasury (id, balance) VALUES (1, 0)");
 
+        // The log gained a guild column with the guild bank tax; add it to a
+        // table created by an earlier version of the module.
+        if (!CharacterDatabase.Query("SHOW COLUMNS FROM mod_restrict_gold_tax_log LIKE 'guild_id'"))
+            CharacterDatabase.DirectExecute(
+                "ALTER TABLE mod_restrict_gold_tax_log ADD COLUMN guild_id INT UNSIGNED NOT NULL DEFAULT 0 "
+                "COMMENT 'Guild whose bank the gold went into or came out of, else 0' AFTER receiver_account");
+
         if (QueryResult result = CharacterDatabase.Query("SELECT balance FROM mod_restrict_gold_treasury WHERE id = 1"))
             s_treasury = (*result)[0].Get<uint64>();
         else
@@ -141,15 +211,15 @@ namespace
     }
 
     void CollectTax(char const* source, uint32 senderGuid, uint32 senderAccount, uint32 receiverGuid, uint32 receiverAccount,
-        uint32 amount, uint32 tax)
+        uint32 amount, uint32 tax, uint32 guildId = 0)
     {
         s_treasury += tax;
 
         CharacterDatabase.Execute("UPDATE mod_restrict_gold_treasury SET balance = balance + {} WHERE id = 1", tax);
         CharacterDatabase.Execute(
-            "INSERT INTO mod_restrict_gold_tax_log (source, sender_guid, sender_account, receiver_guid, receiver_account, amount, tax) "
-            "VALUES ('{}', {}, {}, {}, {}, {}, {})",
-            source, senderGuid, senderAccount, receiverGuid, receiverAccount, amount, tax);
+            "INSERT INTO mod_restrict_gold_tax_log (source, sender_guid, sender_account, receiver_guid, receiver_account, guild_id, amount, tax) "
+            "VALUES ('{}', {}, {}, {}, {}, {}, {}, {})",
+            source, senderGuid, senderAccount, receiverGuid, receiverAccount, guildId, amount, tax);
     }
 
     std::string CharacterName(ObjectGuid guid)
@@ -175,7 +245,13 @@ public:
     // has already been charged the full amount.
     void OnPlayerMoneyChanged(Player* player, int32& amount) override
     {
-        if (amount <= 0 || !TradeTaxActive())
+        if (amount <= 0)
+            return;
+
+        if (TaxGuildBankWithdrawal(player, amount))
+            return;
+
+        if (!TradeTaxActive())
             return;
 
         TradeData* mine = player->GetTradeData();
@@ -206,6 +282,37 @@ public:
         ChatHandler(sender->GetSession()).PSendSysMessage(
             "|cffffd000Realm IRS:|r {} of the {} you gave {} was withheld as trade tax ({}).",
             FormatMoney(tax), FormatMoney(sent), player->GetName(), FormatPercent(rate));
+    }
+
+    // Completes a withdrawal noted by the guild script: the bank has been
+    // debited the full amount and this is the gold reaching the player.
+    static bool TaxGuildBankWithdrawal(Player* player, int32& amount)
+    {
+        uint32 guildId = t_withdrawal.guildId;
+        if (!t_withdrawal.Take(player->GetGUID(), uint32(amount)))
+            return false;
+
+        // The core refuses the gold, and puts it back in the bank, when it
+        // would take the player over a money cap. Nothing moves, so no tax.
+        uint32 sent = uint32(amount);
+        if (player->GetMoney() >= uint32(MAX_MONEY_AMOUNT - sent))
+            return true;
+        if (uint32 trialCap = sWorld->getIntConfig(CONFIG_TRIAL_MONEY_CAP))
+            if (player->GetSession()->IsTrialAccount() && player->GetMoney() + sent > trialCap)
+                return true;
+
+        uint32 rate = RollRate(s_config.guildBankTaxMinPercent, s_config.guildBankTaxMaxPercent);
+        uint32 tax = uint32(uint64(sent) * rate / 100);
+        if (!tax)
+            return true;
+
+        amount -= int32(tax);
+        CollectTax("guild_withdraw", 0, 0, player->GetGUID().GetCounter(), player->GetSession()->GetAccountId(), sent, tax, guildId);
+
+        ChatHandler(player->GetSession()).PSendSysMessage(
+            "|cffffd000Realm IRS:|r {} of the {} you withdrew from the guild bank was withheld as guild bank tax ({}). You receive {}.",
+            FormatMoney(tax), FormatMoney(sent), FormatPercent(rate), FormatMoney(sent - tax));
+        return true;
     }
 
     bool OnPlayerCanInitTrade(Player* player, Player* target) override
@@ -284,6 +391,79 @@ public:
     }
 };
 
+class RestrictGoldGuildScript : public GuildScript
+{
+public:
+    RestrictGoldGuildScript() : GuildScript("RestrictGoldGuildScript",
+        {GUILDHOOK_ON_MEMBER_DEPOSIT_MONEY, GUILDHOOK_ON_MEMBER_WITDRAW_MONEY}) { }
+
+    // The core uses one amount for what the bank gains and what the player
+    // pays. The tax is taken from the player here and the amount lowered by
+    // it: the player still pays what they entered and the bank gains the rest.
+    void OnMemberDepositMoney(Guild* guild, Player* player, uint32& amount) override
+    {
+        // Only a deposit the player asked for at the bank; see PendingBankMove.
+        if (!t_depositRequest.Take(player->GetGUID(), amount))
+            return;
+
+        if (!GuildBankTaxActive() || amount < s_config.guildBankMinAmount)
+            return;
+
+        // The core refuses the deposit after this hook when the bank is full.
+        if (guild->GetTotalBankMoney() > GUILD_BANK_MONEY_LIMIT - amount)
+            return;
+
+        uint32 sent = amount;
+        uint32 rate = RollRate(s_config.guildBankTaxMinPercent, s_config.guildBankTaxMaxPercent);
+        uint32 tax = uint32(uint64(sent) * rate / 100);
+        if (!tax)
+            return;
+
+        player->ModifyMoney(-int32(tax));
+        amount -= tax;
+        CollectTax("guild_deposit", player->GetGUID().GetCounter(), player->GetSession()->GetAccountId(), 0, 0, sent, tax, guild->GetId());
+
+        ChatHandler(player->GetSession()).PSendSysMessage(
+            "|cffffd000Realm IRS:|r {} of the {} you deposited in the guild bank was withheld as guild bank tax ({}). The bank receives {}.",
+            FormatMoney(tax), FormatMoney(sent), FormatPercent(rate), FormatMoney(sent - tax));
+    }
+
+    // Guild-paid repairs are not taxed: that gold goes to the vendor and
+    // never reaches a character.
+    void OnMemberWitdrawMoney(Guild* guild, Player* player, uint32& amount, bool isRepair) override
+    {
+        if (isRepair || !GuildBankTaxActive() || amount < s_config.guildBankMinAmount)
+            return;
+
+        t_withdrawal.Note(player->GetGUID(), amount, guild->GetId());
+    }
+};
+
+class RestrictGoldServerScript : public ServerScript
+{
+public:
+    RestrictGoldServerScript() : ServerScript("RestrictGoldServerScript",
+        {SERVERHOOK_CAN_PACKET_RECEIVE}) { }
+
+    // Runs for every packet, so it does nothing but look at the opcode unless
+    // this is a guild bank deposit request. Never blocks a packet.
+    bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
+    {
+        if (packet.GetOpcode() != CMSG_GUILD_BANK_DEPOSIT_MONEY)
+            return true;
+
+        // Layout: uint64 banker guid, uint32 money.
+        Player* player = session->GetPlayer();
+        if (!player || packet.size() < sizeof(uint64) + sizeof(uint32))
+            return true;
+
+        uint32 money = 0;
+        std::memcpy(&money, packet.contents() + sizeof(uint64), sizeof(money));
+        t_depositRequest.Note(player->GetGUID(), money);
+        return true;
+    }
+};
+
 class RestrictGoldWorldScript : public WorldScript
 {
 public:
@@ -299,12 +479,16 @@ public:
         LoadRange("RestrictGold.Mail.TaxPercentMin", "RestrictGold.Mail.TaxPercentMax",
             s_config.mailTaxMinPercent, s_config.mailTaxMaxPercent);
         s_config.mailMinAmount = sConfigMgr->GetOption<uint32>("RestrictGold.Mail.MinAmount", 0);
+        LoadRange("RestrictGold.GuildBank.TaxPercentMin", "RestrictGold.GuildBank.TaxPercentMax",
+            s_config.guildBankTaxMinPercent, s_config.guildBankTaxMaxPercent);
+        s_config.guildBankMinAmount = sConfigMgr->GetOption<uint32>("RestrictGold.GuildBank.MinAmount", 0);
         s_config.tradeMinAmount = sConfigMgr->GetOption<uint32>("RestrictGold.Trade.MinAmount", 0);
         s_config.announce = sConfigMgr->GetOption<bool>("RestrictGold.Trade.Announce", true);
 
-        LOG_INFO("module", "RestrictGold: enabled={}, tradeTax={}, tradeMinAmount={}, mailTax={}, mailMinAmount={}",
+        LOG_INFO("module", "RestrictGold: enabled={}, tradeTax={}, tradeMinAmount={}, mailTax={}, mailMinAmount={}, guildBankTax={}, guildBankMinAmount={}",
             s_config.enabled.load(), FormatTradeTaxRange(), s_config.tradeMinAmount.load(),
-            FormatMailTaxRange(), s_config.mailMinAmount.load());
+            FormatMailTaxRange(), s_config.mailMinAmount.load(),
+            FormatGuildBankTaxRange(), s_config.guildBankMinAmount.load());
     }
 
     void OnStartup() override
@@ -344,6 +528,9 @@ private:
         AddGossipItemFor(player, GOSSIP_ICON_CHAT,
             "Mail tax: " + (MailTaxActive() ? FormatMailTaxRange() : std::string("none")),
             GOSSIP_SENDER_MAIN, 3);
+        AddGossipItemFor(player, GOSSIP_ICON_CHAT,
+            "Guild bank tax: " + (GuildBankTaxActive() ? FormatGuildBankTaxRange() : std::string("none")),
+            GOSSIP_SENDER_MAIN, 4);
         SendGossipMenuFor(player, IRS_NPC_TEXT, creature->GetGUID());
     }
 };
@@ -379,6 +566,8 @@ void AddRestrictGoldScripts()
 {
     new RestrictGoldPlayerScript();
     new RestrictGoldMailScript();
+    new RestrictGoldGuildScript();
+    new RestrictGoldServerScript();
     new RestrictGoldWorldScript();
     new npc_restrict_gold_irs();
     new RestrictGoldCommandScript();

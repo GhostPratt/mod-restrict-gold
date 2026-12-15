@@ -96,3 +96,42 @@ RestrictGold.Mail.TaxPercentMax = 5
 #
 
 RestrictGold.Mail.MinAmount = 0
+
+########################################
+# Guild bank tax
+########################################
+#
+#    RestrictGold.GuildBank.TaxPercentMin
+#    RestrictGold.GuildBank.TaxPercentMax
+#        Description: Share of the gold a character puts into or takes out of a guild
+#                     bank that is withheld for the realm treasury, in whole percent.
+#                     Each deposit and each withdrawal gets its own rate, picked at
+#                     random from the whole numbers between Min and Max, both included.
+#                     Set both to the same value for a fixed rate. Setting both to 0
+#                     turns the guild bank tax off.
+#                       - Deposit: the character pays the amount entered and the bank
+#                         receives the rest.
+#                       - Withdrawal: the bank loses the amount entered and the
+#                         character receives the rest. The bank log and the daily
+#                         withdrawal limit count the full amount.
+#                     Gold moved from one character to another through the bank is
+#                     therefore taxed twice.
+#                     Not taxed: repairs paid by the guild, and gold other modules put in
+#                     the bank automatically (mod-guildfunds' share of looted and quest
+#                     gold).
+#                     The guild bank window cannot show the tax; the character gets a
+#                     chat line with the rate used.
+#        Default:     5 and 5 (a fixed 5%)
+#
+
+RestrictGold.GuildBank.TaxPercentMin = 5
+RestrictGold.GuildBank.TaxPercentMax = 5
+
+#
+#    RestrictGold.GuildBank.MinAmount
+#        Description: Deposits and withdrawals below this, in copper, are not taxed.
+#                     10000 = 1 gold.
+#        Default:     0 (every amount is taxed)
+#
+
+RestrictGold.GuildBank.MinAmount = 0
