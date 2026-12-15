@@ -58,3 +58,41 @@ RestrictGold.Trade.MinAmount = 0
 #
 
 RestrictGold.Trade.Announce = 1
+
+########################################
+# Mail tax
+########################################
+#
+#    RestrictGold.Mail.TaxPercentMin
+#    RestrictGold.Mail.TaxPercentMax
+#        Description: Share of the gold mailed from one character to another that is
+#                     withheld for the realm treasury, in whole percent. Each taxed mail
+#                     gets its own rate, picked at random from the whole numbers between
+#                     Min and Max, both included. Set both to the same value for a fixed
+#                     rate. Setting both to 0 turns the mail tax off.
+#                     Two kinds of mail are taxed:
+#                       - gold attached to a mail: the sender pays the full amount and
+#                         the postage, and the mail arrives holding the rest;
+#                       - the payment for a cash-on-delivery mail: the buyer pays the
+#                         full price and the seller's payment mail holds the rest.
+#                     Every such mail is taxed, including mail between characters of the
+#                     same account and mail sent by bots. The tax is not given back when
+#                     a mail is returned or expires.
+#                     Auction house mail, returned mail and GM or system mail are not
+#                     taxed.
+#                     The mail window cannot show the tax. The sender, and the receiver
+#                     if online, get a chat line with the rate used.
+#        Default:     5 and 5 (a fixed 5%)
+#
+
+RestrictGold.Mail.TaxPercentMin = 5
+RestrictGold.Mail.TaxPercentMax = 5
+
+#
+#    RestrictGold.Mail.MinAmount
+#        Description: Mailed amounts below this, in copper, are not taxed.
+#                     10000 = 1 gold.
+#        Default:     0 (every amount is taxed)
+#
+
+RestrictGold.Mail.MinAmount = 0

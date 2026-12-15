@@ -1,17 +1,21 @@
 /*
  * mod-restrict-gold
  *
- * Stage one: a tax on gold given in a player-to-player trade. The withheld
- * gold goes to a realm treasury kept in the characters database, and a
- * "Realm IRS" agent in each capital shows the treasury balance.
+ * A tax on gold moved between characters: gold given in a trade, gold mailed
+ * to another character and cash-on-delivery payments. The withheld gold goes
+ * to a realm treasury kept in the characters database, and a "Realm IRS"
+ * agent in each capital shows the treasury balance.
  */
 
+#include "CharacterCache.h"
 #include "Chat.h"
 #include "CommandScript.h"
 #include "Config.h"
 #include "Creature.h"
 #include "DatabaseEnv.h"
 #include "Log.h"
+#include "Mail.h"
+#include "ObjectAccessor.h"
 #include "Player.h"
 #include "Random.h"
 #include "ScriptMgr.h"
@@ -39,6 +43,9 @@ namespace
         std::atomic<uint32> tradeTaxMinPercent{5};
         std::atomic<uint32> tradeTaxMaxPercent{5};
         std::atomic<uint32> tradeMinAmount{0};
+        std::atomic<uint32> mailTaxMinPercent{5};
+        std::atomic<uint32> mailTaxMaxPercent{5};
+        std::atomic<uint32> mailMinAmount{0};
         std::atomic<bool> announce{true};
     };
 
@@ -67,14 +74,22 @@ namespace
         return Acore::StringFormat("{}%", percent);
     }
 
-    // The rate range as text: "5%" when both ends are equal, else "2% to 8%".
-    std::string FormatTradeTaxRange()
+    // A rate range as text: "5%" when both ends are equal, else "2% to 8%".
+    std::string FormatRange(uint32 min, uint32 max)
     {
-        uint32 min = s_config.tradeTaxMinPercent;
-        uint32 max = s_config.tradeTaxMaxPercent;
         if (min == max)
             return FormatPercent(min);
         return FormatPercent(min) + " to " + FormatPercent(max);
+    }
+
+    std::string FormatTradeTaxRange()
+    {
+        return FormatRange(s_config.tradeTaxMinPercent, s_config.tradeTaxMaxPercent);
+    }
+
+    std::string FormatMailTaxRange()
+    {
+        return FormatRange(s_config.mailTaxMinPercent, s_config.mailTaxMaxPercent);
     }
 
     bool TradeTaxActive()
@@ -82,13 +97,35 @@ namespace
         return s_config.enabled && s_config.tradeTaxMaxPercent > 0;
     }
 
-    // Picks this transaction's rate, a whole percentage, at random from the
-    // configured range (both ends included).
-    uint32 RollTradeTaxRate()
+    bool MailTaxActive()
     {
-        uint32 min = s_config.tradeTaxMinPercent;
-        uint32 max = s_config.tradeTaxMaxPercent;
+        return s_config.enabled && s_config.mailTaxMaxPercent > 0;
+    }
+
+    // Picks one transaction's rate, a whole percentage, at random from a
+    // range (both ends included).
+    uint32 RollRate(uint32 min, uint32 max)
+    {
         return min >= max ? max : urand(min, max);
+    }
+
+    // Reads one Min/Max pair of whole percentages, correcting bad values.
+    void LoadRange(char const* minKey, char const* maxKey, std::atomic<uint32>& minOut, std::atomic<uint32>& maxOut)
+    {
+        uint32 min = sConfigMgr->GetOption<uint32>(minKey, 5);
+        uint32 max = sConfigMgr->GetOption<uint32>(maxKey, 5);
+        if (min > 100 || max > 100)
+        {
+            LOG_ERROR("module", "RestrictGold: {} / {} = {} / {} must both be within 0-100. That tax is off.", minKey, maxKey, min, max);
+            min = max = 0;
+        }
+        else if (min > max)
+        {
+            LOG_ERROR("module", "RestrictGold: {} ({}) is above {} ({}). Using them the other way round.", minKey, min, maxKey, max);
+            std::swap(min, max);
+        }
+        minOut = min;
+        maxOut = max;
     }
 
     void LoadTreasury()
@@ -103,7 +140,8 @@ namespace
             LOG_ERROR("module", "RestrictGold: could not read mod_restrict_gold_treasury. Is the module's characters SQL applied?");
     }
 
-    void CollectTax(char const* source, Player* sender, Player* receiver, uint32 amount, uint32 tax)
+    void CollectTax(char const* source, uint32 senderGuid, uint32 senderAccount, uint32 receiverGuid, uint32 receiverAccount,
+        uint32 amount, uint32 tax)
     {
         s_treasury += tax;
 
@@ -111,8 +149,15 @@ namespace
         CharacterDatabase.Execute(
             "INSERT INTO mod_restrict_gold_tax_log (source, sender_guid, sender_account, receiver_guid, receiver_account, amount, tax) "
             "VALUES ('{}', {}, {}, {}, {}, {}, {})",
-            source, sender->GetGUID().GetCounter(), sender->GetSession()->GetAccountId(),
-            receiver->GetGUID().GetCounter(), receiver->GetSession()->GetAccountId(), amount, tax);
+            source, senderGuid, senderAccount, receiverGuid, receiverAccount, amount, tax);
+    }
+
+    std::string CharacterName(ObjectGuid guid)
+    {
+        std::string name;
+        if (!sCharacterCache->GetCharacterNameByGuid(guid, name))
+            name = "another character";
+        return name;
     }
 }
 
@@ -146,13 +191,14 @@ public:
         if (sent < s_config.tradeMinAmount)
             return;
 
-        uint32 rate = RollTradeTaxRate();
+        uint32 rate = RollRate(s_config.tradeTaxMinPercent, s_config.tradeTaxMaxPercent);
         uint32 tax = uint32(uint64(sent) * rate / 100);
         if (!tax)
             return;
 
         amount -= int32(tax);
-        CollectTax("trade", sender, player, sent, tax);
+        CollectTax("trade", sender->GetGUID().GetCounter(), sender->GetSession()->GetAccountId(),
+            player->GetGUID().GetCounter(), player->GetSession()->GetAccountId(), sent, tax);
 
         ChatHandler(player->GetSession()).PSendSysMessage(
             "|cffffd000Realm IRS:|r {} of the {} from {} was withheld as trade tax ({}). You receive {}.",
@@ -176,6 +222,68 @@ public:
     }
 };
 
+class RestrictGoldMailScript : public MailScript
+{
+public:
+    RestrictGoldMailScript() : MailScript("RestrictGoldMailScript",
+        {MAILHOOK_ON_BEFORE_MAIL_DRAFT_SEND_MAIL_TO}) { }
+
+    // Every mail passes through here just before it is written. Two kinds
+    // carry gold from one character to another:
+    //   - a mail a character sends with gold attached; the sender has already
+    //     been charged the full amount and the postage;
+    //   - the payment for a cash-on-delivery mail, which the core sends from
+    //     the buyer to the seller once the buyer has paid.
+    // The gold in the mail is reduced by the tax. Auction house mail, returned
+    // or expired mail and GM or system mail are left alone. The tax is not
+    // given back if the mail is later returned.
+    void OnBeforeMailDraftSendMailTo(MailDraft* mailDraft, MailReceiver const& receiver, MailSender const& sender,
+        MailCheckMask& checked, uint32& /*deliver_delay*/, uint32& /*custom_expiration*/,
+        bool& /*deleteMailItemsFromDB*/, bool& sendMail) override
+    {
+        if (!sendMail || !MailTaxActive())
+            return;
+
+        uint32 sent = mailDraft->GetMoney();
+        if (!sent || sent < s_config.mailMinAmount)
+            return;
+
+        if (sender.GetMailMessageType() != MAIL_NORMAL || sender.GetStationery() == MAIL_STATIONERY_GM)
+            return;
+        if (checked & MAIL_CHECK_MASK_RETURNED)
+            return;
+
+        uint32 senderLow = sender.GetSenderId();
+        uint32 receiverLow = receiver.GetPlayerGUIDLow();
+        if (!senderLow || !receiverLow || senderLow == receiverLow)
+            return;
+
+        uint32 rate = RollRate(s_config.mailTaxMinPercent, s_config.mailTaxMaxPercent);
+        uint32 tax = uint32(uint64(sent) * rate / 100);
+        if (!tax)
+            return;
+
+        mailDraft->AddMoney(sent - tax);
+
+        bool cod = (checked & MAIL_CHECK_MASK_COD_PAYMENT) != 0;
+        ObjectGuid senderGuid = ObjectGuid::Create<HighGuid::Player>(senderLow);
+        ObjectGuid receiverGuid = ObjectGuid::Create<HighGuid::Player>(receiverLow);
+        CollectTax(cod ? "cod" : "mail",
+            senderLow, sCharacterCache->GetCharacterAccountIdByGuid(senderGuid),
+            receiverLow, sCharacterCache->GetCharacterAccountIdByGuid(receiverGuid), sent, tax);
+
+        char const* what = cod ? "cash-on-delivery payment" : "gold";
+        if (Player* from = ObjectAccessor::FindConnectedPlayer(senderGuid))
+            ChatHandler(from->GetSession()).PSendSysMessage(
+                "|cffffd000Realm IRS:|r {} of the {} {} you mailed to {} was withheld as mail tax ({}).",
+                FormatMoney(tax), FormatMoney(sent), what, CharacterName(receiverGuid), FormatPercent(rate));
+        if (Player* to = ObjectAccessor::FindConnectedPlayer(receiverGuid))
+            ChatHandler(to->GetSession()).PSendSysMessage(
+                "|cffffd000Realm IRS:|r {} of the {} {} mailed to you by {} was withheld as mail tax ({}). The mail holds {}.",
+                FormatMoney(tax), FormatMoney(sent), what, CharacterName(senderGuid), FormatPercent(rate), FormatMoney(sent - tax));
+    }
+};
+
 class RestrictGoldWorldScript : public WorldScript
 {
 public:
@@ -186,28 +294,17 @@ public:
     {
         s_config.enabled = sConfigMgr->GetOption<bool>("RestrictGold.Enable", true);
 
-        uint32 minPercent = sConfigMgr->GetOption<uint32>("RestrictGold.Trade.TaxPercentMin", 5);
-        uint32 maxPercent = sConfigMgr->GetOption<uint32>("RestrictGold.Trade.TaxPercentMax", 5);
-        if (minPercent > 100 || maxPercent > 100)
-        {
-            LOG_ERROR("module", "RestrictGold: RestrictGold.Trade.TaxPercentMin/Max = {}/{} must both be within 0-100. Trade tax is off.",
-                minPercent, maxPercent);
-            minPercent = maxPercent = 0;
-        }
-        else if (minPercent > maxPercent)
-        {
-            LOG_ERROR("module", "RestrictGold: RestrictGold.Trade.TaxPercentMin ({}) is above TaxPercentMax ({}). Using them the other way round.",
-                minPercent, maxPercent);
-            std::swap(minPercent, maxPercent);
-        }
-        s_config.tradeTaxMinPercent = minPercent;
-        s_config.tradeTaxMaxPercent = maxPercent;
-
+        LoadRange("RestrictGold.Trade.TaxPercentMin", "RestrictGold.Trade.TaxPercentMax",
+            s_config.tradeTaxMinPercent, s_config.tradeTaxMaxPercent);
+        LoadRange("RestrictGold.Mail.TaxPercentMin", "RestrictGold.Mail.TaxPercentMax",
+            s_config.mailTaxMinPercent, s_config.mailTaxMaxPercent);
+        s_config.mailMinAmount = sConfigMgr->GetOption<uint32>("RestrictGold.Mail.MinAmount", 0);
         s_config.tradeMinAmount = sConfigMgr->GetOption<uint32>("RestrictGold.Trade.MinAmount", 0);
         s_config.announce = sConfigMgr->GetOption<bool>("RestrictGold.Trade.Announce", true);
 
-        LOG_INFO("module", "RestrictGold: enabled={}, tradeTax={}, tradeMinAmount={}",
-            s_config.enabled.load(), FormatTradeTaxRange(), s_config.tradeMinAmount.load());
+        LOG_INFO("module", "RestrictGold: enabled={}, tradeTax={}, tradeMinAmount={}, mailTax={}, mailMinAmount={}",
+            s_config.enabled.load(), FormatTradeTaxRange(), s_config.tradeMinAmount.load(),
+            FormatMailTaxRange(), s_config.mailMinAmount.load());
     }
 
     void OnStartup() override
@@ -244,6 +341,9 @@ private:
         AddGossipItemFor(player, GOSSIP_ICON_CHAT,
             "Trade tax: " + (TradeTaxActive() ? FormatTradeTaxRange() : std::string("none")),
             GOSSIP_SENDER_MAIN, 2);
+        AddGossipItemFor(player, GOSSIP_ICON_CHAT,
+            "Mail tax: " + (MailTaxActive() ? FormatMailTaxRange() : std::string("none")),
+            GOSSIP_SENDER_MAIN, 3);
         SendGossipMenuFor(player, IRS_NPC_TEXT, creature->GetGUID());
     }
 };
@@ -278,6 +378,7 @@ public:
 void AddRestrictGoldScripts()
 {
     new RestrictGoldPlayerScript();
+    new RestrictGoldMailScript();
     new RestrictGoldWorldScript();
     new npc_restrict_gold_irs();
     new RestrictGoldCommandScript();
